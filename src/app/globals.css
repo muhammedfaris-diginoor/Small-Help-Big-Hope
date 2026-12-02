@@ -1,6 +1,8 @@
 @import "tailwindcss";
 
 :root {
+  --font-sans: "Plus Jakarta Sans";
+  --font-script: "Caveat";
   --bg-canvas: #eef3f0;
   --surface: #ffffff;
   --emerald-deep: #0f3d34;
