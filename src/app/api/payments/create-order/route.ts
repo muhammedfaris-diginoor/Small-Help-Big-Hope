@@ -112,11 +112,20 @@ export async function POST(request: Request) {
       keyId: razorpayKeyId,
       receiptNo: record.receiptNo,
     });
-  } catch (error) {
+  } catch (error: unknown) {
     console.error("Create payment order failed:", error);
+    const rzpError = error as {
+      statusCode?: number;
+      error?: { description?: string; code?: string };
+      message?: string;
+    };
+    const detail =
+      rzpError?.error?.description ||
+      rzpError?.message ||
+      "Could not initiate payment order. Please try again.";
     return NextResponse.json(
-      { error: "Could not initiate payment order. Please try again." },
-      { status: 500 }
+      { error: detail },
+      { status: rzpError?.statusCode && rzpError.statusCode >= 400 ? rzpError.statusCode : 500 }
     );
   }
 }
