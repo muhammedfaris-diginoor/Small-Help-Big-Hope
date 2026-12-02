@@ -92,11 +92,11 @@ test("verifies Razorpay checkout and webhook HMAC-SHA256 signatures", () => {
   );
 });
 
-test("tracks contributions idempotently toward ₹40,00,000 target", () => {
+test("tracks contributions idempotently toward ₹40,00,000 target", async () => {
   const dbPath = makeTempDbPath();
 
   try {
-    const initial = getCampaignSummary({ dbPath });
+    const initial = await getCampaignSummary({ dbPath });
     assert.equal(initial.targetPaise, 400000000);
     assert.equal(initial.collectedPaise, 0);
     assert.equal(initial.remainingPaise, 400000000);
@@ -104,7 +104,7 @@ test("tracks contributions idempotently toward ₹40,00,000 target", () => {
     assert.equal(initial.updates.length, 1);
 
     // Pending order does not increase collected amount
-    createPendingContribution(
+    await createPendingContribution(
       {
         razorpayOrderId: "order_abc",
         amountPaise: 500000, // ₹5,000
@@ -115,12 +115,12 @@ test("tracks contributions idempotently toward ₹40,00,000 target", () => {
       dbPath
     );
 
-    const afterOrder = getCampaignSummary({ dbPath });
+    const afterOrder = await getCampaignSummary({ dbPath });
     assert.equal(afterOrder.collectedPaise, 0);
     assert.equal(afterOrder.supporterCount, 0);
 
     // Capture payment once
-    const firstCapture = markContributionCaptured(
+    const firstCapture = await markContributionCaptured(
       {
         razorpayOrderId: "order_abc",
         razorpayPaymentId: "pay_xyz",
@@ -132,7 +132,7 @@ test("tracks contributions idempotently toward ₹40,00,000 target", () => {
     assert.equal(firstCapture.contribution?.status, "captured");
 
     // Re-capturing via webhook must be idempotent
-    const secondCapture = markContributionCaptured(
+    const secondCapture = await markContributionCaptured(
       {
         razorpayOrderId: "order_abc",
         razorpayPaymentId: "pay_xyz",
@@ -143,7 +143,7 @@ test("tracks contributions idempotently toward ₹40,00,000 target", () => {
     assert.equal(secondCapture.alreadyCaptured, true);
 
     // Anonymous order + capture
-    createPendingContribution(
+    await createPendingContribution(
       {
         razorpayOrderId: "order_anon",
         amountPaise: 100000, // ₹1,000
@@ -152,7 +152,7 @@ test("tracks contributions idempotently toward ₹40,00,000 target", () => {
       },
       dbPath
     );
-    markContributionCaptured(
+    await markContributionCaptured(
       {
         razorpayOrderId: "order_anon",
         razorpayPaymentId: "pay_anon",
@@ -162,17 +162,17 @@ test("tracks contributions idempotently toward ₹40,00,000 target", () => {
     );
 
     // Failed order should not affect total
-    createPendingContribution(
+    await createPendingContribution(
       {
         razorpayOrderId: "order_fail",
         amountPaise: 200000,
       },
       dbPath
     );
-    markContributionFailed("order_fail", "pay_fail", dbPath);
+    await markContributionFailed("order_fail", "pay_fail", dbPath);
 
     // Offline contribution + progress update
-    recordOfflineContribution(
+    await recordOfflineContribution(
       {
         amountPaise: 400000, // ₹4,000
         donorName: "Rahul",
@@ -180,7 +180,7 @@ test("tracks contributions idempotently toward ₹40,00,000 target", () => {
       },
       dbPath
     );
-    addProgressUpdate(
+    await addProgressUpdate(
       {
         title: "First Milestone",
         body: "Collected first ₹10,000!",
@@ -190,10 +190,10 @@ test("tracks contributions idempotently toward ₹40,00,000 target", () => {
     );
 
     // Webhook event idempotency
-    assert.equal(recordWebhookEventOnce("evt_1", "payment.captured", "{}", dbPath), true);
-    assert.equal(recordWebhookEventOnce("evt_1", "payment.captured", "{}", dbPath), false);
+    assert.equal(await recordWebhookEventOnce("evt_1", "payment.captured", "{}", dbPath), true);
+    assert.equal(await recordWebhookEventOnce("evt_1", "payment.captured", "{}", dbPath), false);
 
-    const finalSummary = getCampaignSummary({ dbPath });
+    const finalSummary = await getCampaignSummary({ dbPath });
     assert.equal(finalSummary.collectedPaise, 1000000); // ₹10,000
     assert.equal(finalSummary.remainingPaise, 399000000);
     assert.equal(finalSummary.supporterCount, 3);
@@ -204,7 +204,7 @@ test("tracks contributions idempotently toward ₹40,00,000 target", () => {
     );
     assert.equal(anonEntry?.displayName, "Kind Well-Wisher");
   } finally {
-    closeDbForTests(dbPath);
+    await closeDbForTests(dbPath);
     fs.rmSync(path.dirname(dbPath), { recursive: true, force: true });
   }
 });

@@ -7,8 +7,8 @@ import { formatDisplayDate, formatINR } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
 
-export default function UpdatesPage() {
-  const summary = getCampaignSummary({ supporterLimit: 10, updateLimit: 100 });
+export default async function UpdatesPage() {
+  const summary = await getCampaignSummary({ supporterLimit: 10, updateLimit: 100 });
 
   return (
     <div className="flex min-h-screen flex-col">

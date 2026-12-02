@@ -6,7 +6,7 @@ export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
-    const summary = getCampaignSummary();
+    const summary = await getCampaignSummary();
     const env = getEnvConfig();
     return NextResponse.json({
       ...summary,

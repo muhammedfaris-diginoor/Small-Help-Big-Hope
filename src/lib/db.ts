@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { getEnvConfig } from "./env.ts";
 import { calculateProgressPercent } from "./format.ts";
 
@@ -56,111 +55,156 @@ export interface ContributionRecord {
   capturedAt: string | null;
 }
 
-const dbCache = new Map<string, DatabaseSync>();
-
-function initSchema(db: DatabaseSync, targetPaise: number) {
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA busy_timeout = 5000;
-
-    CREATE TABLE IF NOT EXISTS campaign_settings (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
-      title TEXT NOT NULL,
-      subtitle TEXT NOT NULL,
-      target_amount_paise INTEGER NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS contributions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      receipt_no TEXT NOT NULL UNIQUE,
-      razorpay_order_id TEXT UNIQUE,
-      razorpay_payment_id TEXT UNIQUE,
-      amount_paise INTEGER NOT NULL CHECK (amount_paise > 0),
-      currency TEXT NOT NULL DEFAULT 'INR',
-      donor_name TEXT NOT NULL DEFAULT '',
-      donor_email TEXT NOT NULL DEFAULT '',
-      donor_phone TEXT NOT NULL DEFAULT '',
-      message TEXT NOT NULL DEFAULT '',
-      is_anonymous INTEGER NOT NULL DEFAULT 0,
-      payment_method TEXT NOT NULL DEFAULT '',
-      source TEXT NOT NULL DEFAULT 'razorpay',
-      status TEXT NOT NULL DEFAULT 'created',
-      created_at TEXT NOT NULL,
-      captured_at TEXT
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_contributions_status_captured
-      ON contributions (status, captured_at DESC);
-
-    CREATE TABLE IF NOT EXISTS progress_updates (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      body TEXT NOT NULL,
-      milestone_amount_paise INTEGER,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS webhook_events (
-      event_id TEXT PRIMARY KEY,
-      event_type TEXT NOT NULL,
-      payload_json TEXT NOT NULL,
-      processed_at TEXT NOT NULL
-    );
-  `);
-
-  const now = new Date().toISOString();
-  const existingCampaign = db
-    .prepare("SELECT id, target_amount_paise FROM campaign_settings WHERE id = 1")
-    .get() as { id: number; target_amount_paise: number } | undefined;
-
-  if (!existingCampaign) {
-    db.prepare(
-      `INSERT INTO campaign_settings (id, title, subtitle, target_amount_paise, updated_at)
-       VALUES (1, ?, ?, ?, ?)`
-    ).run("Small Help, Big Hope", "Bank Loan Closure", targetPaise, now);
-  }
-
-  const updateCount = db
-    .prepare("SELECT COUNT(*) as count FROM progress_updates")
-    .get() as { count: number };
-
-  if (updateCount.count === 0) {
-    db.prepare(
-      `INSERT INTO progress_updates (title, body, milestone_amount_paise, created_at)
-       VALUES (?, ?, ?, ?)`
-    ).run(
-      "Campaign Launched",
-      "Thank you for visiting and supporting this journey toward closing the bank loan. Every contribution and good wish brings us closer to a fresh start.",
-      0,
-      now
-    );
-  }
+interface WebhookEventRecord {
+  eventId: string;
+  eventType: string;
+  payloadJson: string;
+  processedAt: string;
 }
 
-export function getDb(customPath?: string): DatabaseSync {
+interface StoreData {
+  nextContributionId: number;
+  nextUpdateId: number;
+  targetAmountPaise: number;
+  contributions: ContributionRecord[];
+  updates: ProgressUpdate[];
+  webhookEvents: WebhookEventRecord[];
+}
+
+const memoryStoreCache = new Map<string, StoreData>();
+const REDIS_STATE_KEY = "shbh:campaign:state:v1";
+
+function getRedisRestConfig(): { url: string; token: string } | null {
+  const url =
+    process.env.KV_REST_API_URL?.trim() ||
+    process.env.UPSTASH_REDIS_REST_URL?.trim() ||
+    "";
+  const token =
+    process.env.KV_REST_API_TOKEN?.trim() ||
+    process.env.UPSTASH_REDIS_REST_TOKEN?.trim() ||
+    "";
+  if (!url || !token) return null;
+  return { url: url.replace(/\/+$/, ""), token };
+}
+
+function createInitialStore(targetPaise: number): StoreData {
+  const now = new Date().toISOString();
+  return {
+    nextContributionId: 1,
+    nextUpdateId: 2,
+    targetAmountPaise: targetPaise,
+    contributions: [],
+    updates: [
+      {
+        id: 1,
+        title: "Campaign Launched",
+        body: "Thank you for visiting and supporting this journey toward closing the bank loan. Every contribution and good wish brings us closer to a fresh start.",
+        milestoneAmountPaise: 0,
+        createdAt: now,
+      },
+    ],
+    webhookEvents: [],
+  };
+}
+
+function resolveStoreFilePath(customPath?: string): string {
+  if (customPath) return customPath;
+  const envPath = process.env.DATABASE_PATH?.trim();
+  if (envPath && !envPath.endsWith(".db")) {
+    return path.isAbsolute(envPath)
+      ? envPath
+      : path.resolve(process.cwd(), envPath);
+  }
+  if (process.env.VERCEL === "1" || process.env.AWS_LAMBDA_FUNCTION_NAME) {
+    return "/tmp/shbh-campaign.json";
+  }
+  return path.resolve(process.cwd(), "data", "campaign.json");
+}
+
+async function readStore(customPath?: string): Promise<StoreData> {
   const env = getEnvConfig();
-  const resolvedPath = customPath ?? env.dbPath;
-  const cached = dbCache.get(resolvedPath);
+
+  if (!customPath) {
+    const redis = getRedisRestConfig();
+    if (redis) {
+      try {
+        const res = await fetch(
+          `${redis.url}/get/${encodeURIComponent(REDIS_STATE_KEY)}`,
+          {
+            headers: { Authorization: `Bearer ${redis.token}` },
+            cache: "no-store",
+          }
+        );
+        if (res.ok) {
+          const data = (await res.json()) as { result?: string | null };
+          if (data.result) {
+            return JSON.parse(data.result) as StoreData;
+          }
+          const initial = createInitialStore(env.targetPaise);
+          await writeStore(initial);
+          return initial;
+        }
+      } catch (err) {
+        console.warn("Redis read failed, falling back to local/tmp store:", err);
+      }
+    }
+  }
+
+  const filePath = resolveStoreFilePath(customPath);
+  const cached = memoryStoreCache.get(filePath);
   if (cached) return cached;
 
-  if (resolvedPath !== ":memory:") {
-    const dir = path.dirname(resolvedPath);
-    fs.mkdirSync(dir, { recursive: true });
+  try {
+    if (fs.existsSync(filePath)) {
+      const raw = fs.readFileSync(filePath, "utf8");
+      const parsed = JSON.parse(raw) as StoreData;
+      memoryStoreCache.set(filePath, parsed);
+      return parsed;
+    }
+  } catch (err) {
+    console.warn("Store file read failed, initializing fresh store:", err);
   }
 
-  const db = new DatabaseSync(resolvedPath);
-  initSchema(db, env.targetPaise);
-  dbCache.set(resolvedPath, db);
-  return db;
+  const initial = createInitialStore(env.targetPaise);
+  await writeStore(initial, customPath);
+  return initial;
 }
 
-export function closeDbForTests(customPath: string) {
-  const db = dbCache.get(customPath);
-  if (db) {
-    db.close();
-    dbCache.delete(customPath);
+async function writeStore(store: StoreData, customPath?: string): Promise<void> {
+  if (!customPath) {
+    const redis = getRedisRestConfig();
+    if (redis) {
+      try {
+        await fetch(`${redis.url}/set/${encodeURIComponent(REDIS_STATE_KEY)}`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${redis.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(JSON.stringify(store)),
+        });
+        return;
+      } catch (err) {
+        console.warn("Redis write failed, falling back to local/tmp store:", err);
+      }
+    }
   }
+
+  const filePath = resolveStoreFilePath(customPath);
+  memoryStoreCache.set(filePath, store);
+
+  try {
+    if (filePath !== ":memory:") {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, JSON.stringify(store, null, 2), "utf8");
+    }
+  } catch (err) {
+    console.warn("Store file write failed (using in-memory state):", err);
+  }
+}
+
+export async function closeDbForTests(customPath: string): Promise<void> {
+  memoryStoreCache.delete(resolveStoreFilePath(customPath));
 }
 
 function generateReceiptNo(): string {
@@ -169,28 +213,7 @@ function generateReceiptNo(): string {
   return `SHBH-${year}-${suffix}`;
 }
 
-function mapContributionRow(row: Record<string, unknown>): ContributionRecord {
-  return {
-    id: Number(row.id),
-    receiptNo: String(row.receipt_no),
-    razorpayOrderId: row.razorpay_order_id ? String(row.razorpay_order_id) : null,
-    razorpayPaymentId: row.razorpay_payment_id ? String(row.razorpay_payment_id) : null,
-    amountPaise: Number(row.amount_paise),
-    currency: String(row.currency),
-    donorName: String(row.donor_name ?? ""),
-    donorEmail: String(row.donor_email ?? ""),
-    donorPhone: String(row.donor_phone ?? ""),
-    message: String(row.message ?? ""),
-    isAnonymous: Number(row.is_anonymous) === 1,
-    paymentMethod: String(row.payment_method ?? ""),
-    source: (String(row.source) as ContributionSource) || "razorpay",
-    status: (String(row.status) as ContributionStatus) || "created",
-    createdAt: String(row.created_at),
-    capturedAt: row.captured_at ? String(row.captured_at) : null,
-  };
-}
-
-export function createPendingContribution(
+export async function createPendingContribution(
   input: {
     razorpayOrderId: string;
     amountPaise: number;
@@ -202,40 +225,34 @@ export function createPendingContribution(
     isAnonymous?: boolean;
   },
   customPath?: string
-): ContributionRecord {
-  const db = getDb(customPath);
+): Promise<ContributionRecord> {
+  const store = await readStore(customPath);
   const now = new Date().toISOString();
-  const receiptNo = generateReceiptNo();
+  const record: ContributionRecord = {
+    id: store.nextContributionId++,
+    receiptNo: generateReceiptNo(),
+    razorpayOrderId: input.razorpayOrderId,
+    razorpayPaymentId: null,
+    amountPaise: input.amountPaise,
+    currency: input.currency ?? "INR",
+    donorName: (input.donorName ?? "").trim(),
+    donorEmail: (input.donorEmail ?? "").trim(),
+    donorPhone: (input.donorPhone ?? "").trim(),
+    message: (input.message ?? "").trim(),
+    isAnonymous: Boolean(input.isAnonymous),
+    paymentMethod: "",
+    source: "razorpay",
+    status: "created",
+    createdAt: now,
+    capturedAt: null,
+  };
 
-  const stmt = db.prepare(`
-    INSERT INTO contributions (
-      receipt_no, razorpay_order_id, amount_paise, currency,
-      donor_name, donor_email, donor_phone, message, is_anonymous,
-      source, status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'razorpay', 'created', ?)
-  `);
-
-  const result = stmt.run(
-    receiptNo,
-    input.razorpayOrderId,
-    input.amountPaise,
-    input.currency ?? "INR",
-    (input.donorName ?? "").trim(),
-    (input.donorEmail ?? "").trim(),
-    (input.donorPhone ?? "").trim(),
-    (input.message ?? "").trim(),
-    input.isAnonymous ? 1 : 0,
-    now
-  );
-
-  const inserted = db
-    .prepare("SELECT * FROM contributions WHERE id = ?")
-    .get(Number(result.lastInsertRowid)) as Record<string, unknown>;
-
-  return mapContributionRow(inserted);
+  store.contributions.push(record);
+  await writeStore(store, customPath);
+  return { ...record };
 }
 
-export function markContributionCaptured(
+export async function markContributionCaptured(
   input: {
     razorpayOrderId: string;
     razorpayPaymentId: string;
@@ -243,92 +260,76 @@ export function markContributionCaptured(
     amountPaise?: number;
   },
   customPath?: string
-): { contribution: ContributionRecord | null; alreadyCaptured: boolean } {
-  const db = getDb(customPath);
+): Promise<{ contribution: ContributionRecord | null; alreadyCaptured: boolean }> {
+  const store = await readStore(customPath);
   const now = new Date().toISOString();
 
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    let existing = db
-      .prepare("SELECT * FROM contributions WHERE razorpay_order_id = ?")
-      .get(input.razorpayOrderId) as Record<string, unknown> | undefined;
+  const existing = store.contributions.find(
+    (c) =>
+      (input.razorpayOrderId && c.razorpayOrderId === input.razorpayOrderId) ||
+      (input.razorpayPaymentId &&
+        c.razorpayPaymentId === input.razorpayPaymentId)
+  );
 
-    if (!existing && input.razorpayPaymentId) {
-      existing = db
-        .prepare("SELECT * FROM contributions WHERE razorpay_payment_id = ?")
-        .get(input.razorpayPaymentId) as Record<string, unknown> | undefined;
-    }
-
-    if (!existing) {
-      db.exec("COMMIT");
-      return { contribution: null, alreadyCaptured: false };
-    }
-
-    if (String(existing.status) === "captured") {
-      db.exec("COMMIT");
-      return {
-        contribution: mapContributionRow(existing),
-        alreadyCaptured: true,
-      };
-    }
-
-    const nextMethod = input.paymentMethod?.trim() || String(existing.payment_method || "razorpay");
-    db.prepare(
-      `UPDATE contributions
-       SET status = 'captured',
-           razorpay_payment_id = COALESCE(NULLIF(?, ''), razorpay_payment_id),
-           payment_method = ?,
-           captured_at = ?
-       WHERE id = ?`
-    ).run(input.razorpayPaymentId, nextMethod, now, Number(existing.id));
-
-    const updated = db
-      .prepare("SELECT * FROM contributions WHERE id = ?")
-      .get(Number(existing.id)) as Record<string, unknown>;
-
-    db.exec("COMMIT");
-    return {
-      contribution: mapContributionRow(updated),
-      alreadyCaptured: false,
-    };
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
+  if (!existing) {
+    return { contribution: null, alreadyCaptured: false };
   }
+
+  if (existing.status === "captured") {
+    return { contribution: { ...existing }, alreadyCaptured: true };
+  }
+
+  existing.status = "captured";
+  if (input.razorpayPaymentId) {
+    existing.razorpayPaymentId = input.razorpayPaymentId;
+  }
+  existing.paymentMethod =
+    input.paymentMethod?.trim() || existing.paymentMethod || "razorpay";
+  existing.capturedAt = now;
+
+  await writeStore(store, customPath);
+  return { contribution: { ...existing }, alreadyCaptured: false };
 }
 
-export function markContributionFailed(
+export async function markContributionFailed(
   razorpayOrderId: string,
   razorpayPaymentId?: string,
   customPath?: string
-): void {
-  const db = getDb(customPath);
-  db.prepare(
-    `UPDATE contributions
-     SET status = 'failed',
-         razorpay_payment_id = COALESCE(NULLIF(?, ''), razorpay_payment_id)
-     WHERE razorpay_order_id = ? AND status = 'created'`
-  ).run(razorpayPaymentId ?? "", razorpayOrderId);
+): Promise<void> {
+  const store = await readStore(customPath);
+  const existing = store.contributions.find(
+    (c) => c.razorpayOrderId === razorpayOrderId && c.status === "created"
+  );
+  if (!existing) return;
+
+  existing.status = "failed";
+  if (razorpayPaymentId) {
+    existing.razorpayPaymentId = razorpayPaymentId;
+  }
+  await writeStore(store, customPath);
 }
 
-export function recordWebhookEventOnce(
+export async function recordWebhookEventOnce(
   eventId: string,
   eventType: string,
   payloadJson: string,
   customPath?: string
-): boolean {
-  const db = getDb(customPath);
-  const now = new Date().toISOString();
-  const result = db
-    .prepare(
-      `INSERT OR IGNORE INTO webhook_events (event_id, event_type, payload_json, processed_at)
-       VALUES (?, ?, ?, ?)`
-    )
-    .run(eventId, eventType, payloadJson, now);
-  return Number(result.changes) > 0;
+): Promise<boolean> {
+  const store = await readStore(customPath);
+  const exists = store.webhookEvents.some((e) => e.eventId === eventId);
+  if (exists) return false;
+
+  store.webhookEvents.push({
+    eventId,
+    eventType,
+    payloadJson,
+    processedAt: new Date().toISOString(),
+  });
+  await writeStore(store, customPath);
+  return true;
 }
 
-export function recordOfflineContribution(
+export async function recordOfflineContribution(
   input: {
     amountPaise: number;
     donorName: string;
@@ -337,167 +338,115 @@ export function recordOfflineContribution(
     isAnonymous?: boolean;
   },
   customPath?: string
-): ContributionRecord {
-  const db = getDb(customPath);
+): Promise<ContributionRecord> {
+  const store = await readStore(customPath);
   const now = new Date().toISOString();
-  const receiptNo = generateReceiptNo();
+  const record: ContributionRecord = {
+    id: store.nextContributionId++,
+    receiptNo: generateReceiptNo(),
+    razorpayOrderId: null,
+    razorpayPaymentId: null,
+    amountPaise: input.amountPaise,
+    currency: "INR",
+    donorName: input.donorName.trim(),
+    donorEmail: "",
+    donorPhone: "",
+    message: (input.message ?? "").trim(),
+    isAnonymous: Boolean(input.isAnonymous),
+    paymentMethod: (input.paymentMethod ?? "Direct Bank / UPI").trim(),
+    source: "offline",
+    status: "captured",
+    createdAt: now,
+    capturedAt: now,
+  };
 
-  const result = db
-    .prepare(
-      `INSERT INTO contributions (
-        receipt_no, amount_paise, currency, donor_name, message,
-        is_anonymous, payment_method, source, status, created_at, captured_at
-      ) VALUES (?, ?, 'INR', ?, ?, ?, ?, 'offline', 'captured', ?, ?)`
-    )
-    .run(
-      receiptNo,
-      input.amountPaise,
-      input.donorName.trim(),
-      (input.message ?? "").trim(),
-      input.isAnonymous ? 1 : 0,
-      (input.paymentMethod ?? "Direct Bank / UPI").trim(),
-      now,
-      now
-    );
-
-  const row = db
-    .prepare("SELECT * FROM contributions WHERE id = ?")
-    .get(Number(result.lastInsertRowid)) as Record<string, unknown>;
-
-  return mapContributionRow(row);
+  store.contributions.push(record);
+  await writeStore(store, customPath);
+  return { ...record };
 }
 
-export function addProgressUpdate(
+export async function addProgressUpdate(
   input: {
     title: string;
     body: string;
     milestoneAmountPaise?: number | null;
   },
   customPath?: string
-): ProgressUpdate {
-  const db = getDb(customPath);
-  const now = new Date().toISOString();
-  const result = db
-    .prepare(
-      `INSERT INTO progress_updates (title, body, milestone_amount_paise, created_at)
-       VALUES (?, ?, ?, ?)`
-    )
-    .run(
-      input.title.trim(),
-      input.body.trim(),
-      input.milestoneAmountPaise ?? null,
-      now
-    );
-
-  const row = db
-    .prepare("SELECT * FROM progress_updates WHERE id = ?")
-    .get(Number(result.lastInsertRowid)) as Record<string, unknown>;
-
-  return {
-    id: Number(row.id),
-    title: String(row.title),
-    body: String(row.body),
-    milestoneAmountPaise:
-      row.milestone_amount_paise === null || row.milestone_amount_paise === undefined
-        ? null
-        : Number(row.milestone_amount_paise),
-    createdAt: String(row.created_at),
+): Promise<ProgressUpdate> {
+  const store = await readStore(customPath);
+  const update: ProgressUpdate = {
+    id: store.nextUpdateId++,
+    title: input.title.trim(),
+    body: input.body.trim(),
+    milestoneAmountPaise: input.milestoneAmountPaise ?? null,
+    createdAt: new Date().toISOString(),
   };
+  store.updates.push(update);
+  await writeStore(store, customPath);
+  return { ...update };
 }
 
-export function getCampaignSummary(
-  options?: { supporterLimit?: number; updateLimit?: number; dbPath?: string }
-): CampaignSummary {
-  const db = getDb(options?.dbPath);
+export async function getCampaignSummary(options?: {
+  supporterLimit?: number;
+  updateLimit?: number;
+  dbPath?: string;
+}): Promise<CampaignSummary> {
+  const store = await readStore(options?.dbPath);
   const supporterLimit = options?.supporterLimit ?? 25;
   const updateLimit = options?.updateLimit ?? 20;
 
-  const settings = db
-    .prepare("SELECT target_amount_paise FROM campaign_settings WHERE id = 1")
-    .get() as { target_amount_paise: number } | undefined;
+  const targetPaise =
+    store.targetAmountPaise || getEnvConfig().targetPaise;
 
-  const targetPaise = settings?.target_amount_paise ?? getEnvConfig().targetPaise;
+  const captured = store.contributions
+    .filter((c) => c.status === "captured")
+    .sort((a, b) => {
+      const timeA = Date.parse(a.capturedAt ?? a.createdAt);
+      const timeB = Date.parse(b.capturedAt ?? b.createdAt);
+      return timeB - timeA || b.id - a.id;
+    });
 
-  const totals = db
-    .prepare(
-      `SELECT
-         COALESCE(SUM(amount_paise), 0) AS collected_paise,
-         COUNT(*) AS supporter_count
-       FROM contributions
-       WHERE status = 'captured'`
-    )
-    .get() as { collected_paise: number; supporter_count: number };
-
-  const collectedPaise = Number(totals.collected_paise ?? 0);
+  const collectedPaise = captured.reduce((sum, c) => sum + c.amountPaise, 0);
   const remainingPaise = Math.max(0, targetPaise - collectedPaise);
   const percent = calculateProgressPercent(collectedPaise, targetPaise);
 
-  const supporterRows = db
-    .prepare(
-      `SELECT id, receipt_no, donor_name, amount_paise, message, is_anonymous,
-              payment_method, source, captured_at, created_at
-       FROM contributions
-       WHERE status = 'captured'
-       ORDER BY COALESCE(captured_at, created_at) DESC, id DESC
-       LIMIT ?`
-    )
-    .all(supporterLimit) as Record<string, unknown>[];
+  const recentSupporters: PublicSupporter[] = captured
+    .slice(0, supporterLimit)
+    .map((c) => ({
+      id: c.id,
+      receiptNo: c.receiptNo,
+      displayName:
+        c.isAnonymous || !c.donorName.trim()
+          ? "Kind Well-Wisher"
+          : c.donorName.trim(),
+      amountPaise: c.amountPaise,
+      message: c.message,
+      paymentMethod: c.paymentMethod,
+      source: c.source,
+      capturedAt: c.capturedAt ?? c.createdAt,
+    }));
 
-  const recentSupporters: PublicSupporter[] = supporterRows.map((row) => {
-    const isAnon = Number(row.is_anonymous) === 1;
-    const rawName = String(row.donor_name ?? "").trim();
-    return {
-      id: Number(row.id),
-      receiptNo: String(row.receipt_no),
-      displayName: isAnon || !rawName ? "Kind Well-Wisher" : rawName,
-      amountPaise: Number(row.amount_paise),
-      message: String(row.message ?? ""),
-      paymentMethod: String(row.payment_method ?? ""),
-      source: (String(row.source) as ContributionSource) || "razorpay",
-      capturedAt: String(row.captured_at ?? row.created_at),
-    };
-  });
-
-  const updateRows = db
-    .prepare(
-      `SELECT id, title, body, milestone_amount_paise, created_at
-       FROM progress_updates
-       ORDER BY created_at DESC, id DESC
-       LIMIT ?`
-    )
-    .all(updateLimit) as Record<string, unknown>[];
-
-  const updates: ProgressUpdate[] = updateRows.map((row) => ({
-    id: Number(row.id),
-    title: String(row.title),
-    body: String(row.body),
-    milestoneAmountPaise:
-      row.milestone_amount_paise === null || row.milestone_amount_paise === undefined
-        ? null
-        : Number(row.milestone_amount_paise),
-    createdAt: String(row.created_at),
-  }));
+  const updates = [...store.updates]
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id)
+    .slice(0, updateLimit);
 
   return {
     targetPaise,
     collectedPaise,
     remainingPaise,
     percent,
-    supporterCount: Number(totals.supporter_count ?? 0),
+    supporterCount: captured.length,
     recentSupporters,
     updates,
   };
 }
 
-export function getAdminContributions(limit = 100, customPath?: string): ContributionRecord[] {
-  const db = getDb(customPath);
-  const rows = db
-    .prepare(
-      `SELECT * FROM contributions
-       ORDER BY created_at DESC, id DESC
-       LIMIT ?`
-    )
-    .all(limit) as Record<string, unknown>[];
-
-  return rows.map(mapContributionRow);
+export async function getAdminContributions(
+  limit = 100,
+  customPath?: string
+): Promise<ContributionRecord[]> {
+  const store = await readStore(customPath);
+  return [...store.contributions]
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id)
+    .slice(0, limit);
 }

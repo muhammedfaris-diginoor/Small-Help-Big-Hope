@@ -58,7 +58,7 @@ export async function POST(request: Request) {
 
     if (!isRazorpayConfigured()) {
       const demoOrderId = `order_demo_${crypto.randomBytes(6).toString("hex")}`;
-      const record = createPendingContribution({
+      const record = await createPendingContribution({
         razorpayOrderId: demoOrderId,
         amountPaise,
         currency: "INR",
@@ -91,7 +91,7 @@ export async function POST(request: Request) {
       },
     });
 
-    const record = createPendingContribution({
+    const record = await createPendingContribution({
       razorpayOrderId: order.id,
       amountPaise: Number(order.amount),
       currency: order.currency,

@@ -45,8 +45,8 @@ export async function GET() {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const summary = getCampaignSummary({ supporterLimit: 50, updateLimit: 50 });
-  const contributions = getAdminContributions(150);
+  const summary = await getCampaignSummary({ supporterLimit: 50, updateLimit: 50 });
+  const contributions = await getAdminContributions(150);
 
   return NextResponse.json({
     summary,
@@ -67,7 +67,7 @@ export async function POST(request: Request) {
   }
 
   if (parsed.data.action === "add_update") {
-    const update = addProgressUpdate({
+    const update = await addProgressUpdate({
       title: parsed.data.title,
       body: parsed.data.body,
       milestoneAmountPaise:
@@ -78,11 +78,11 @@ export async function POST(request: Request) {
     return NextResponse.json({
       ok: true,
       update,
-      summary: getCampaignSummary({ supporterLimit: 50, updateLimit: 50 }),
+      summary: await getCampaignSummary({ supporterLimit: 50, updateLimit: 50 }),
     });
   }
 
-  const contribution = recordOfflineContribution({
+  const contribution = await recordOfflineContribution({
     amountPaise: Math.round(parsed.data.amountInr * 100),
     donorName: parsed.data.donorName,
     message: parsed.data.message,
@@ -93,6 +93,6 @@ export async function POST(request: Request) {
   return NextResponse.json({
     ok: true,
     contribution,
-    summary: getCampaignSummary({ supporterLimit: 50, updateLimit: 50 }),
+    summary: await getCampaignSummary({ supporterLimit: 50, updateLimit: 50 }),
   });
 }

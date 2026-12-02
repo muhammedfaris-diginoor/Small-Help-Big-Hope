@@ -24,10 +24,11 @@ yarn-error.log*
 .env
 .env*.local
 
-# sqlite database
+# local database files
 /data/*.db
 /data/*.db-wal
 /data/*.db-shm
+/data/*.json
 
 # typescript
 *.tsbuildinfo

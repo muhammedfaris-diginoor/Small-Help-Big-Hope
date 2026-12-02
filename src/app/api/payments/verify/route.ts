@@ -50,7 +50,7 @@ export async function POST(request: Request) {
 
       if (demo_outcome === "failed") {
         const attemptId = `pay_demo_fail_${crypto.randomBytes(5).toString("hex")}`;
-        markContributionFailed(demo_order_id, attemptId);
+        await markContributionFailed(demo_order_id, attemptId);
         return NextResponse.json({
           verified: false,
           failed: true,
@@ -67,7 +67,7 @@ export async function POST(request: Request) {
       }
 
       const demoPaymentId = `pay_demo_${crypto.randomBytes(6).toString("hex")}`;
-      const { contribution } = markContributionCaptured({
+      const { contribution } = await markContributionCaptured({
         razorpayOrderId: demo_order_id,
         razorpayPaymentId: demoPaymentId,
         paymentMethod: payment_method,
@@ -93,7 +93,7 @@ export async function POST(request: Request) {
             : contribution.donorName || "Kind Well-Wisher",
           capturedAt: contribution.capturedAt ?? contribution.createdAt,
         },
-        summary: getCampaignSummary(),
+        summary: await getCampaignSummary(),
       });
     }
 
@@ -139,7 +139,7 @@ export async function POST(request: Request) {
       console.warn("Could not fetch payment metadata from Razorpay:", fetchErr);
     }
 
-    const { contribution } = markContributionCaptured({
+    const { contribution } = await markContributionCaptured({
       razorpayOrderId: razorpay_order_id,
       razorpayPaymentId: razorpay_payment_id,
       paymentMethod,
@@ -152,7 +152,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const summary = getCampaignSummary();
+    const summary = await getCampaignSummary();
 
     return NextResponse.json({
       verified: true,

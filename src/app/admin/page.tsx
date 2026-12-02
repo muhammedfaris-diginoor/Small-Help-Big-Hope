@@ -9,9 +9,9 @@ export const dynamic = "force-dynamic";
 export default async function AdminPage() {
   const authenticated = await isAdminAuthenticated();
   const summary = authenticated
-    ? getCampaignSummary({ supporterLimit: 50, updateLimit: 50 })
+    ? await getCampaignSummary({ supporterLimit: 50, updateLimit: 50 })
     : null;
-  const contributions = authenticated ? getAdminContributions(150) : [];
+  const contributions = authenticated ? await getAdminContributions(150) : [];
 
   return (
     <div className="flex min-h-screen flex-col">

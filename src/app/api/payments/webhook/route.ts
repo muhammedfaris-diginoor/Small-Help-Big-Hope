@@ -44,7 +44,7 @@ export async function POST(request: Request) {
     const eventType = parsed.event ?? "unknown";
 
     if (eventId) {
-      const isNew = recordWebhookEventOnce(eventId, eventType, rawBody);
+      const isNew = await recordWebhookEventOnce(eventId, eventType, rawBody);
       if (!isNew) {
         return NextResponse.json({ ok: true, duplicate: true });
       }
@@ -61,7 +61,7 @@ export async function POST(request: Request) {
         : "RAZORPAY";
 
       if (orderId) {
-        markContributionCaptured({
+        await markContributionCaptured({
           razorpayOrderId: orderId,
           razorpayPaymentId: paymentId,
           paymentMethod: method,
@@ -71,7 +71,7 @@ export async function POST(request: Request) {
     } else if (eventType === "payment.failed") {
       const orderId = paymentEntity?.order_id ?? "";
       if (orderId) {
-        markContributionFailed(orderId, paymentEntity?.id);
+        await markContributionFailed(orderId, paymentEntity?.id);
       }
     }
 

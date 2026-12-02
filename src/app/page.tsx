@@ -4,8 +4,8 @@ import { isRazorpayConfigured } from "@/lib/env";
 
 export const dynamic = "force-dynamic";
 
-export default function HomePage() {
-  const summary = getCampaignSummary();
+export default async function HomePage() {
+  const summary = await getCampaignSummary();
   const razorpayConfigured = isRazorpayConfigured();
 
   return (
