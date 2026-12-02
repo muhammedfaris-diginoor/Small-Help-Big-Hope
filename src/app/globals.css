@@ -1,0 +1,46 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #eef3f0;
+  --surface: #ffffff;
+  --emerald-deep: #0f3d34;
+  --emerald-primary: #145346;
+  --emerald-accent: #1d8a56;
+  --sage-soft: #e3efe7;
+  --gold-cta: #f5b82e;
+  --gold-cta-hover: #e5a619;
+  --text-main: #182722;
+  --text-muted: #52665e;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-main);
+  font-family: var(--font-sans), system-ui, -apple-system, sans-serif;
+}
+
+.font-script {
+  font-family: var(--font-script), cursive;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only-receipt {
+    position: static !important;
+    box-shadow: none !important;
+    border: 1px solid #d1d5db !important;
+  }
+}
